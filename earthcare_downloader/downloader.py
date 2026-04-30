@@ -13,7 +13,11 @@ from functools import partial
 import getpass
 
 logger.remove()
-logger.add(sys.stderr, level="INFO", format="[{level}] {time}: {message}", colorize=True)
+logger.add(
+    sys.stderr,
+    level="INFO",
+    format="[<level>{level:<8}]</level> | <cyan>{name}</cyan> | <green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green>: <level>{message}</level>",
+    colorize=True)
 
 class EarthCAREDownloader:
     def __init__(self, config_path=os.path.join(ROOT_PROJECT_PATH, "configs", "default.yml"), no_download=False):
@@ -118,6 +122,7 @@ class EarthCAREDownloader:
         if self.max_download_workers > 64:
             logger.warning("Number of parallel downloads is set to a very high value. Will default to 64 processes.")
             self.max_download_workers = 64
+        self.allow_duplicates = self.config.get("allow_duplicates", False)
 
         # Initialize and sanitize internal variables
         self._search_results = {}
@@ -272,7 +277,7 @@ class EarthCAREDownloader:
             for item in items[product_type]:
                 # Identify data assets - typically 'data' or specific file types
                 download_url = item.assets["product"].get_absolute_href()
-                filename = download_url.split('/')[-1] + ".zip"
+                filename = item.properties.get("title") + ".zip"
                 start_datetime = item.properties.get("start_datetime")
                 end_datetime = item.properties.get("end_datetime")
 
@@ -283,6 +288,31 @@ class EarthCAREDownloader:
                 end_datetimes.append(end_datetime)
 
         return download_urls, filenames, download_product_types, start_datetimes, end_datetimes
+
+    @staticmethod
+    def _remove_duplicates(items):
+        """
+        Removes duplicates from 'items' based on the 'sat:absolute_orbit' property.
+        Keeps the latest available processed version for each duplicate occurrence.
+        """
+        product_types = list(items.keys())
+        unique_items = {}
+        for product_type in product_types:
+            for item in items[product_type]:
+                orbit_id = item.properties.get("sat:absolute_orbit")
+                if product_type not in list(unique_items.keys()):
+                    unique_items[product_type] = {}
+                if unique_items[product_type].get(orbit_id, None) is None:
+                    unique_items[product_type][orbit_id] = [item]
+                else:
+                    unique_items[product_type][orbit_id].append(item)
+        for product_type in product_types:
+            for orbit_id in list(unique_items[product_type].keys()):
+                unique_items[product_type][orbit_id] = sorted(unique_items[product_type][orbit_id], key=lambda x: x.properties.get("processing:datetime"), reverse=True)[0]
+        reconstructed_items = {}
+        for product_type in product_types:
+            reconstructed_items[product_type] = list(unique_items[product_type].values())
+        return reconstructed_items
 
     def set_token(self, offline_token=None, no_download=False):
         """
@@ -310,7 +340,7 @@ class EarthCAREDownloader:
 
     def set_config(self, config_path=None, no_download=False, bbox=None, save_download_metadata_csv=None,
                    download_dir=None, overwrite_cache=None, unzip_files=None, delete_zips=None,
-                   max_items=None, max_download_workers=None, product_types=None):
+                   max_items=None, max_download_workers=None, product_types=None, allow_duplicates=None):
         """
         Convenience function to overwrite configs after the downloader has been initialized. All parameters are optional
             and kwargs take priority over the config file (if provided).
@@ -416,6 +446,10 @@ class EarthCAREDownloader:
         if self.max_download_workers > 64:
             logger.warning("Number of parallel downloads is set to a very high value. Will default to 64 processes.")
             self.max_download_workers = 64
+        if allow_duplicates is not None:
+            self.allow_duplicates = allow_duplicates
+        else:
+            self.allow_duplicates = self.config.get("allow_duplicates", False)
         
         self._delete_internal_cached_results()
         if not os.path.exists(self.download_dir):
@@ -478,7 +512,7 @@ class EarthCAREDownloader:
 
         datetime_filter = self._get_datetime_filter(start_date, end_date)
 
-        items = {}
+        return_items = {}
 
         for product_type in product_types:
             logger.info(f"Searching for {product_type} products...")
@@ -495,15 +529,26 @@ class EarthCAREDownloader:
                 )
                 self._warned_about_missing_data = True
 
-            # Append to global _search_results only if reasonable number of items are found
-            if len(items) < 100:
-                if self._search_results.get(product_type, None) is not None:
-                    self._search_results[product_type].extend(items)
-                else:
-                    self._search_results[product_type] = items
-                logger.info(f"Found {len(items)} items matching the criteria.")
+            logger.info(f"Found {len(items)} items matching the criteria.")
+            return_items[product_type] = items
 
-        return items
+        if not self.allow_duplicates:
+            logger.info("Removing duplicate items...")
+            before_duplicate_removal = sum([len(return_items[key]) for key in list(return_items.keys())])
+            return_items = self._remove_duplicates(return_items)
+            after_duplicate_removal = sum([len(return_items[key]) for key in list(return_items.keys())])
+            logger.info(f"Removed {before_duplicate_removal - after_duplicate_removal} duplicate items from all product types.")
+
+        for product_type in product_types:
+            if self._search_results.get(product_type, None) is not None:
+                self._search_results[product_type].extend(return_items[product_type])
+            else:
+                self._search_results[product_type] = return_items[product_type]
+
+        logger.success(
+            f"Search completed. Found {sum([len(items) for items in return_items.values()])} items in total.")
+
+        return return_items
 
     def save_download_metadata(self, items=None):
         """
@@ -622,49 +667,127 @@ class EarthCAREDownloader:
                 )
         logger.success("Download finished successfully!")
 
-    def list_downloaded_files(self, only_unzipped=True, product_types=None):
+    def list_found_files(self, items=None, product_types=None, display_all_files=False):
+        """
+        Lists files found based on a given search result and product types.
+
+        This method processes search results to identify and collect files related to
+        specific product types. It allows customizing the search by providing specific
+        items and product types. If no items or product types are provided, it uses
+        default cached search results or considers all available product types.
+
+        Parameters:
+            items (Optional[Dict[str, List[Any]]]): A dictionary containing the search
+                results, categorized by product types. Defaults cached results if not provided.
+            product_types (Optional[List[str]]): A list of product types to filter the
+                search results. Each type is case-insensitive and automatically
+                converted to uppercase. Defaults all keys in the provided items if not provided.
+            display_all_files (Optional, bool): A boolean parameter to specify whether all files found should be
+                displayed in the console. Defaults to False.
+
+        Returns:
+            List[str]: A list of filenames corresponding to the found files. Filenames
+            are generated based on the 'title' property of search items, appended with
+            '.h5'.
+
+        Raises:
+            TypeError: If `product_types` is provided and is not of type list or str.
+        """
+        if items is None:
+            if self._search_results is None:
+                logger.error("No search results found. Please run a search first.")
+                return []
+            else:
+                items = self._search_results
+
+        if product_types is None:
+            product_types = list(items.keys())
+
+        if not isinstance(product_types, list):
+            product_types = [product_types]
+
+        product_types = [product_type.upper() for product_type in product_types]
+
+        found_files = []
+
+        for product_type in product_types:
+            if items[product_type] is not None:
+                logger.info(f"Found {len(items[product_type])} files for {product_type} products.")
+                for item in items[product_type]:
+                    found_files.append(item.properties.get("title") + ".h5")
+            else:
+                logger.warning(f"No files found for {product_type} products. Check spelling or search criteria!")
+
+        logger.success(f"Found {len(found_files)} files.")
+
+        if display_all_files:
+            files_found_str = '\n'.join(found_files)
+            logger.info(f"Files found:\n{files_found_str}")
+
+        return found_files
+
+    def list_downloaded_files(self, only_unzipped=True, display_all_files=False):
         """
         Lists the downloaded files from the specified directory with an option to filter only for unzipped files.
 
         This method walks through the directory tree starting at the specified download directory (`self.download_dir`)
         and identifies the downloaded files based on their extensions. If `only_unzipped` is set to True, only files
         with extensions `.H5`, `.h5`, or `.nc` will be included. Otherwise, files with extensions `.zip`, `.H5`,
-        `.h5`, or `.nc` will be included. It extracts a product type from the file name and maps it to its
-        full file path.
+        `.h5`, or `.nc` will be included.
 
         :param only_unzipped: A boolean parameter to specify whether only unzipped files (with extensions `.H5`,
                               `.h5`, `.nc`) should be listed. If False, zipped files (with `.zip` extension)
                               are also included. Defaults to True.
         :type only_unzipped: bool
-        :return: A dictionary where keys are the product types extracted from file names, and values are the
-                 full paths of the corresponding files.
+        :param display_all_files: A boolean parameter to specify whether all files found in the directory should be
+                                  displayed in the console. Defaults to False.
+        :return: A list of downloaded file paths found in 'download_folder'.
         :rtype: dict
         """
-        found_files = {}
+        found_files = []
         for root, dirs, files in os.walk(self.download_dir):
             for file in files:
                 if only_unzipped:
                     if file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
-                        #ECA_EXBC_ATL_AER_2A_20260222T233519Z_20260223T014417Z_09881B
-                        product_type = file[9:19]
-                        if product_types is not None:
-                            if product_type not in product_types:
-                                continue
-                        if product_type not in list(found_files.keys()):
-                            found_files[product_type] = [os.path.join(root, file)]
-                        else:
-                            found_files[product_type].append(os.path.join(root, file))
+                        found_files.append(os.path.join(root, file))
                 else:
                     if file.endswith(".zip") or file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
-                        product_type = file[9:19]
-                        if product_types is not None:
-                            if product_type not in product_types:
-                                continue
-                        if product_type not in list(found_files.keys()):
-                            found_files[product_type] = [os.path.join(root, file)]
-                        else:
-                            found_files[product_type].append(os.path.join(root, file))
+                        found_files.append(os.path.join(root, file))
+
+        if display_all_files:
+            files_found_str = '\n'.join(found_files)
+            logger.info(f"Files found:\n{files_found_str}")
+
         return found_files
+
+    def filter_found_items(self, keep_files, items=None):
+        """
+        Filters the given items to include only those found in the keep_files list. If
+        no items are provided, it defaults to filtering the existing cached search results.
+
+        Args:
+            keep_files (list): A list of file names to keep in the result.
+            items (dict, optional): A dictionary containing items grouped by product
+                type. If not provided, the existing cached search results are used.
+
+        Returns:
+            dict: A dictionary containing filtered items grouped by product type.
+        """
+        if items is None:
+            items = self._search_results
+
+        filtered_files = {}
+
+        product_types = list(items.keys())
+        for product_type in product_types:
+            for file in items[product_type]:
+                if file.properties.get('title') + ".h5" in keep_files:
+                    if product_type not in list(filtered_files.keys()):
+                        filtered_files[product_type] = [file]
+                    else:
+                        filtered_files[product_type].append(file)
+
+        return filtered_files
 
 if __name__ == "__main__":
     downloader = EarthCAREDownloader()
