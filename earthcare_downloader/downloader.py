@@ -622,7 +622,7 @@ class EarthCAREDownloader:
                 )
         logger.success("Download finished successfully!")
 
-    def list_downloaded_files(self, only_unzipped=True):
+    def list_downloaded_files(self, only_unzipped=True, product_types=None):
         """
         Lists the downloaded files from the specified directory with an option to filter only for unzipped files.
 
@@ -647,6 +647,9 @@ class EarthCAREDownloader:
                     if file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
                         #ECA_EXBC_ATL_AER_2A_20260222T233519Z_20260223T014417Z_09881B
                         product_type = file[9:19]
+                        if product_types is not None:
+                            if product_type not in product_types:
+                                continue
                         if product_type not in list(found_files.keys()):
                             found_files[product_type] = [os.path.join(root, file)]
                         else:
@@ -654,6 +657,9 @@ class EarthCAREDownloader:
                 else:
                     if file.endswith(".zip") or file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
                         product_type = file[9:19]
+                        if product_types is not None:
+                            if product_type not in product_types:
+                                continue
                         if product_type not in list(found_files.keys()):
                             found_files[product_type] = [os.path.join(root, file)]
                         else:
