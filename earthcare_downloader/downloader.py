@@ -726,7 +726,7 @@ class EarthCAREDownloader:
 
         return found_files
 
-    def list_downloaded_files(self, only_unzipped=True, display_all_files=False):
+    def list_downloaded_files(self, only_unzipped=True, display_all_files=False, product_types=None):
         """
         Lists the downloaded files from the specified directory with an option to filter only for unzipped files.
 
@@ -749,9 +749,17 @@ class EarthCAREDownloader:
             for file in files:
                 if only_unzipped:
                     if file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
+                        if product_types is not None:
+                            product_type = file[9:19]
+                            if product_type not in product_types:
+                                continue
                         found_files.append(os.path.join(root, file))
                 else:
                     if file.endswith(".zip") or file.endswith(".H5") or file.endswith(".h5") or file.endswith(".nc"):
+                        if product_types is not None:
+                            product_type = file[9:19]
+                            if product_type not in product_types:
+                                continue
                         found_files.append(os.path.join(root, file))
 
         if display_all_files:
