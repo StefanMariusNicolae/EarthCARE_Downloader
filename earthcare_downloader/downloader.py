@@ -803,7 +803,10 @@ class EarthCAREDownloader:
             product_types = list(items.keys())
 
         if not isinstance(product_types, list):
-            product_types = [product_types]
+            if isinstance(product_types, str):
+                product_types = [product_types]
+            else:
+                logger.critical("'product_types' must be a list or str.")
 
         product_types = [product_type.upper() for product_type in product_types]
 
@@ -849,6 +852,8 @@ class EarthCAREDownloader:
         if isinstance(product_types, str):
             logger.warning("Please enter 'product_types' as a list of strings.")
             product_types = [product_types]
+        elif not isinstance(product_types, list):
+            logger.critical("Please enter 'product_types' as a list of strings.")
         for root, dirs, files in os.walk(self.download_dir):
             for file in files:
                 if only_unzipped:
