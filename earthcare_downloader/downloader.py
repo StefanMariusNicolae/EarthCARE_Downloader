@@ -146,7 +146,10 @@ class EarthCAREDownloader:
         }
 
         response = requests.post(url, data=data)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            logger.critical("Could not initiliaze downloader because access token is missing/wrong. Please set 'no_download' option to 'True'.")
         access_token = response.json().get("access_token")
         logger.success("Access token retrieved successfully.")
 
