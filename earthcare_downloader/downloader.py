@@ -127,6 +127,7 @@ class EarthCAREDownloader:
         # Initialize and sanitize internal variables
         self._search_results = {}
         self._warned_about_missing_data = False
+        self._last_bbox_used = None
 
         # Make sure download directory exists
         if not os.path.exists(self.download_dir):
@@ -314,6 +315,83 @@ class EarthCAREDownloader:
             reconstructed_items[product_type] = list(unique_items[product_type].values())
         return reconstructed_items
 
+    @staticmethod
+    def _get_bbox_from_csv_filepath(csv_filepath):
+        csv_filepath = os.path.basename(csv_filepath)
+        bbox_str = csv_filepath.split("bbox-")[1].split("_")[0]
+
+        # We need to handle negative coordinates. If any of them have a leading "-", then the splitting will result
+        # in an empty string before the negative coordinate.
+        reconstructed_split_bbox_str = []
+        split_bbox_str = bbox_str.split("-")
+        for idx, string in enumerate(split_bbox_str):
+            # This can fail in the case of double empty strings one next to another. Should not happen, but just in case...
+            if string == "" or string.replace("-", "") == "":
+                split_bbox_str[idx+1] = "-" + split_bbox_str[idx+1]
+                continue
+            reconstructed_split_bbox_str.append(string)
+
+        bbox = [float(item) for item in reconstructed_split_bbox_str]
+        return bbox
+
+    @staticmethod
+    def _read_metadata_csv(csv_filepath):
+        df = pd.read_csv(csv_filepath)
+        download_urls = df["download_url"].tolist()
+        filenames = df["filename"].tolist()
+        product_types = df["product_type"].tolist()
+        start_datetimes = df["start_datetime"].tolist()
+        end_datetimes = df["end_datetime"].tolist()
+        return download_urls, filenames, product_types, start_datetimes, end_datetimes
+
+    def _download_routine(self, bbox, download_urls, filenames, download_product_types, disable_progress_bar, silent, overwrite_cache):
+        if not len(download_urls):
+            logger.warning("No items to download. Exiting...")
+            return
+
+        # Construct identifying string name
+        bbox_str = f"bbox-{bbox[0]:.2f}-{bbox[1]:.2f}-{bbox[2]:.2f}-{bbox[3]:.2f}"
+
+        if self.parallel_download:
+            no_of_workers = min(self.max_download_workers, len(download_urls))
+            if disable_progress_bar is False or disable_progress_bar is None:
+                logger.warning("Parallel downloading does not support a progress bar! It will be disabled.")
+                disable_progress_bar = True
+            # Download files in parallel
+            logger.info(
+                f"Downloading {len(download_urls)} files in parallel with {no_of_workers} processes. This can take a while...")
+            with mp.Pool(processes=no_of_workers) as pool:
+                pool.starmap(
+                    partial(self._download_file,
+                            download_dir=self.download_dir,
+                            token=self.token,
+                            unzip=self.unzip_files,
+                            delete_zips=self.delete_zips,
+                            disable_progress_bar=disable_progress_bar if disable_progress_bar is not None else True,
+                            silent=silent if silent is not None else False,
+                            overwrite_cache=self.overwrite_cache if overwrite_cache is None else overwrite_cache,
+                            bbox_str=bbox_str),
+                    zip(download_urls, filenames, download_product_types)
+                )
+        else:
+            logger.info(f"Downloading {len(download_urls)} files sequentially. This can take a while...")
+            # Download files sequentially
+            for url, filename, product_type in zip(download_urls, filenames, download_product_types):
+                self._download_file(
+                    url,
+                    filename,
+                    product_type,
+                    download_dir=self.download_dir,
+                    token=self.token,
+                    unzip=self.unzip_files,
+                    delete_zips=self.delete_zips,
+                    disable_progress_bar=disable_progress_bar if disable_progress_bar is not None else False,
+                    silent=silent if silent is not None else False,
+                    overwrite_cache=self.overwrite_cache if overwrite_cache is None else overwrite_cache,
+                    bbox_str=bbox_str
+                )
+        logger.success("Download finished successfully!")
+
     def set_token(self, offline_token=None, no_download=False):
         """
         Sets the offline token and determines the download permissions based on the
@@ -357,6 +435,7 @@ class EarthCAREDownloader:
         :param max_items: Maximum number of items to retrieve from the API
         :param max_download_workers: Number of parallel download processes
         :param product_types: List of product types to download
+        :param allow_duplicates: Whether to allow duplicate items to be downloaded
         :return: None
         """
         # Check if the config file is provided and load it if it is. If not, fallback onto original settings
@@ -370,6 +449,8 @@ class EarthCAREDownloader:
 
         if product_types is not None:
             self.product_types = product_types
+            if not isinstance(self.product_types, list):
+                self.product_types = [self.product_types]
         else:
             self.product_types = self.config.get("product_type", [])
         if not isinstance(self.product_types, list):
@@ -532,6 +613,8 @@ class EarthCAREDownloader:
             logger.info(f"Found {len(items)} items matching the criteria.")
             return_items[product_type] = items
 
+        self._last_bbox_used = bbox
+
         if not self.allow_duplicates:
             logger.info("Removing duplicate items...")
             before_duplicate_removal = sum([len(return_items[key]) for key in list(return_items.keys())])
@@ -566,7 +649,9 @@ class EarthCAREDownloader:
         :return: None
         """
 
-        bbox_str = f"bbox-{self.bbox[0]:.2f}-{self.bbox[1]:.2f}-{self.bbox[2]:.2f}-{self.bbox[3]:.2f}"
+        bbox = self._last_bbox_used
+
+        bbox_str = f"bbox-{bbox[0]:.2f}-{bbox[1]:.2f}-{bbox[2]:.2f}-{bbox[3]:.2f}"
 
         csv_file_path = os.path.join(self.download_dir, f"download_metadata_{bbox_str}_{pd.Timestamp.now().strftime('%Y-%m-%dT%H-%M-%S')}.csv")
 
@@ -583,8 +668,8 @@ class EarthCAREDownloader:
             "start_datetime": start_datetimes,
             "end_datetime": end_datetimes
         })
-        download_metadata.to_csv(csv_file_path, index=False)
 
+        download_metadata.to_csv(csv_file_path, index=False)
 
     def download(self, items=None, silent=None, disable_progress_bar=None, overwrite_cache=None):
         """
@@ -619,53 +704,67 @@ class EarthCAREDownloader:
         if items is None:
             items = self._search_results
 
+        bbox = self._last_bbox_used
+
         logger.info(f"Preparing products for download...")
         download_urls, filenames, download_product_types, start_datetimes, end_datetimes = self._prepare_download_metadata(items)
 
         if self.save_download_metadata_csv:
             self.save_download_metadata(items)
 
-        # Construct identifying string name
-        bbox_str = f"bbox-{self.bbox[0]:.2f}-{self.bbox[1]:.2f}-{self.bbox[2]:.2f}-{self.bbox[3]:.2f}"
+        self._download_routine(
+            bbox=bbox,
+            download_urls=download_urls,
+            filenames=filenames,
+            download_product_types=download_product_types,
+            disable_progress_bar=disable_progress_bar,
+            silent=silent,
+            overwrite_cache=overwrite_cache
+        )
 
-        if self.parallel_download:
-            no_of_workers = min(self.max_download_workers, len(download_urls))
-            if disable_progress_bar is False or disable_progress_bar is None:
-                logger.warning("Parallel downloading does not support a progress bar! It will be disabled.")
-                disable_progress_bar = True
-            # Download files in parallel
-            logger.info(f"Downloading {len(download_urls)} files in parallel with {no_of_workers} processes. This can take a while...")
-            with mp.Pool(processes=no_of_workers) as pool:
-                pool.starmap(
-                    partial(self._download_file,
-                            download_dir=self.download_dir,
-                            token=self.token,
-                            unzip=self.unzip_files,
-                            delete_zips=self.delete_zips,
-                            disable_progress_bar=disable_progress_bar if disable_progress_bar is not None else True,
-                            silent=silent if silent is not None else False,
-                            overwrite_cache=self.overwrite_cache if overwrite_cache is None else overwrite_cache,
-                            bbox_str=bbox_str),
-                    zip(download_urls, filenames, download_product_types)
-                )
-        else:
-            logger.info(f"Downloading {len(download_urls)} files sequentially. This can take a while...")
-            # Download files sequentially
-            for url, filename, product_type in zip(download_urls, filenames, download_product_types):
-                self._download_file(
-                    url,
-                    filename,
-                    product_type,
-                    download_dir=self.download_dir,
-                    token=self.token,
-                    unzip=self.unzip_files,
-                    delete_zips=self.delete_zips,
-                    disable_progress_bar=disable_progress_bar if disable_progress_bar is not None else False,
-                    silent=silent if silent is not None else False,
-                    overwrite_cache=self.overwrite_cache if overwrite_cache is None else overwrite_cache,
-                    bbox_str=bbox_str
-                )
-        logger.success("Download finished successfully!")
+    def download_from_csv(self, csv_filepath, silent=None, disable_progress_bar=None, overwrite_cache=None):
+        """
+                Download specified from an already saved metadata csv file,
+                progress bar configuration, and parallel or sequential downloading.
+
+                If no items are specified, this method will attempt to download all cached results from previous queries.
+
+                :param csv_filepath: str or PathLike which points to the csv file containing the download metadata.
+                :type csv_filepath: str or PathLike, required
+                :param silent: If set to True, suppresses most logging output during
+                    the download process. Defaults to None, which preserves the original
+                    verbosity setting.
+                :type silent: bool, optional
+                :param disable_progress_bar: If set to True, disables the progress bar during
+                    the download process. Defaults to None, which retains the existing
+                    progress bar setting for single-threaded operation. The progress bar is
+                    automatically disabled for parallel processing.
+                :type disable_progress_bar: bool, optional
+                :param overwrite_cache: If set to True, overwrites local cached files
+                    during the download process. Defaults to None, which uses the instance's
+                    existing cache overwriting policy from the config file.
+                :type overwrite_cache: bool, optional
+                :return: None
+                """
+
+        if not self.can_download:
+            logger.error("Cannot download data, skipping download.")
+            return
+
+        bbox = self._get_bbox_from_csv_filepath(csv_filepath)
+
+        logger.info(f"Preparing products for download...")
+        download_urls, filenames, download_product_types, _, _ = self._read_metadata_csv(csv_filepath)
+
+        self._download_routine(
+            bbox=bbox,
+            download_urls=download_urls,
+            filenames=filenames,
+            download_product_types=download_product_types,
+            disable_progress_bar=disable_progress_bar,
+            silent=silent,
+            overwrite_cache=overwrite_cache
+        )
 
     def list_found_files(self, items=None, product_types=None, display_all_files=False):
         """
@@ -741,10 +840,15 @@ class EarthCAREDownloader:
         :type only_unzipped: bool
         :param display_all_files: A boolean parameter to specify whether all files found in the directory should be
                                   displayed in the console. Defaults to False.
+        :param product_types: A list of product types to filter the downloaded files after.
+        :type product_types: List[str]
         :return: A list of downloaded file paths found in 'download_folder'.
         :rtype: dict
         """
         found_files = []
+        if isinstance(product_types, str):
+            logger.warning("Please enter 'product_types' as a list of strings.")
+            product_types = [product_types]
         for root, dirs, files in os.walk(self.download_dir):
             for file in files:
                 if only_unzipped:
@@ -798,11 +902,34 @@ class EarthCAREDownloader:
         return filtered_files
 
 if __name__ == "__main__":
-    downloader = EarthCAREDownloader()
-    found_items = downloader.search()  # Query with the default settings in config file
-    downloader.download(items=found_items)
-    restricted_search_items = downloader.search(start_date="2026-02-01", end_date="2026-02-02")
-    downloader.save_download_metadata(restricted_search_items)
+    config_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "configs", "config.yml"))
+    downloader = EarthCAREDownloader(config_path=config_path)
+    # found_items = downloader.search()  # Query with the default settings in config file
+    # downloader.download(items=found_items)
+    # restricted_search_items = downloader.search(start_date="2025-03-01", end_date="2025-05-31")
+    delta_lat = 0.5
+    delta_lon = 0.5
+    station_coordinates = {
+        # "GSFC": (38.9930, -76.8400),
+        # "Barcelona": (41.3860, 2.11700),
+        # "Warsaw": (52.2100, 20.9800),
+        # "Dushanbe": (38.5594, 68.8561),
+        # "SGP": (36.607322, -97.487643),
+        # "ENA": (39.0916, -28.0257),
+        # "INOE": (44.34, 26.012),
+        # "KUO": (62.7333, 27.5500),
+        "LIM": (34.6771, 33.0376),
+    }
+    bboxes = {}
+    for key in station_coordinates.keys():
+        bboxes[key] = (station_coordinates[key][1] - delta_lon, station_coordinates[key][0] - delta_lat, station_coordinates[key][1] + delta_lon, station_coordinates[key][0] + delta_lat)
 
-    # Download all cached items, from both queries
-    downloader.download()
+    for key in bboxes.keys():
+        search_items = downloader.search(start_date="2025-01-01", end_date="2025-12-31", bbox=bboxes[key])
+        downloader.save_download_metadata(search_items)
+        downloader.download(items=search_items)
+
+    # downloader.save_download_metadata(restricted_search_items)
+    #
+    # # Download all cached items, from both queries
+    # downloader.download()
